@@ -205,7 +205,7 @@ static int *frame_sizes = NULL;
 #define DEBUG_MAX_FRAME_SIZE 2000
 #define DEBUG_FRAME_SIZE_INC \
     do { \
-    if (frame_sizes != NULL) { \
+    if (frame_sizes != NULL && f->datalen >= 0) { \
         if (f->datalen >= DEBUG_MAX_FRAME_SIZE) \
             ++frame_sizes[DEBUG_MAX_FRAME_SIZE]; \
         else \
@@ -223,6 +223,13 @@ static int lintog72x_new(struct ast_trans_pvt *pvt)
     #endif
     state->coder = ippsMalloc_8u(encoder_size);
     state->scratch_mem = ippsMalloc_8u(coder_size_scratch);
+    if (!state->coder || !state->scratch_mem) {
+        ippsFree(state->coder);
+        ippsFree(state->scratch_mem);
+        state->coder = NULL;
+        state->scratch_mem = NULL;
+        return -1;
+    }
     #if G72X_9
         apiG729Encoder_InitBuff(state->coder, state->scratch_mem);
         apiG729Encoder_Init(state->coder, G729A_CODEC, G729Encode_VAD_Disabled);
@@ -232,6 +239,9 @@ static int lintog72x_new(struct ast_trans_pvt *pvt)
     #endif
 #else
     state->coder = initBcg729EncoderChannel(0);
+    if (!state->coder) {
+        return -1;
+    }
 #endif
     return 0;
 }
@@ -246,6 +256,13 @@ static int g72xtolin_new(struct ast_trans_pvt *pvt)
     #endif
     state->coder = ippsMalloc_8u(decoder_size);
     state->scratch_mem = ippsMalloc_8u(coder_size_scratch);
+    if (!state->coder || !state->scratch_mem) {
+        ippsFree(state->coder);
+        ippsFree(state->scratch_mem);
+        state->coder = NULL;
+        state->scratch_mem = NULL;
+        return -1;
+    }
     #if G72X_9
         apiG729Decoder_InitBuff(state->coder, state->scratch_mem);
         apiG729Decoder_Init(state->coder, G729A_CODEC);
@@ -255,6 +272,9 @@ static int g72xtolin_new(struct ast_trans_pvt *pvt)
     #endif
 #else
     state->coder = initBcg729DecoderChannel();
+    if (!state->coder) {
+        return -1;
+    }
 #endif
     return 0;
 }
@@ -299,7 +319,9 @@ static struct ast_frame *g72xtolin_sample(void)
     return &f;
 }
 
+#if !G72X_BCG729
 static unsigned char lost_frame[G72X_FRAME_LEN] = { 0 };
+#endif
 
 #if G72X_9
     #if !G72X_BCG729
@@ -324,6 +346,10 @@ static int g72xtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
     int framesize;
     int x;
 
+    if (f->datalen < 0 || (f->datalen > 0 && !f->FRAME_DATA)) {
+        return -1;
+    }
+
     DEBUG_FRAME_SIZE_INC;
 
     if (f->datalen == 0) {  /* Native PLC interpolation */
@@ -335,7 +361,8 @@ static int g72xtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 #if !G72X_BCG729
         apiG729Decode(state->coder, (unsigned char *)lost_frame, g729_frame_type(0), dst + pvt->samples);
 #else
-        bcg729Decoder(state->coder, (unsigned char *)lost_frame, 0, 1, 0, 0, dst + pvt->samples);
+        /* Pass NULL bitStream so bcg729 preserves Annex B CNG state during DTX silence */
+        bcg729Decoder(state->coder, NULL, 0, 1, 0, 0, dst + pvt->samples);
 #endif
         pvt->samples += G729_SAMPLES;
         pvt->datalen += 2 * G729_SAMPLES; /* 2 bytes/sample */
@@ -343,18 +370,23 @@ static int g72xtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
     }
 
     for(x = 0; x < f->datalen; x += framesize) {
-        if (pvt->samples + G729_SAMPLES > BUFFER_SAMPLES) { /* XXX how the hell this BUFFER_SAMPLES check is supposed to catch memory overruns? use buf_size */
+        int remaining = f->datalen - x;
+        if (remaining >= G729_FRAME_LEN)
+            framesize = G729_FRAME_LEN; /* regular 729a frame */
+        else if (remaining == 2)
+            framesize = 2;  /* Annex B SID */
+        else {
+            ast_debug(1, "Ignoring truncated/unsupported G.729 frame tail (%d bytes)\n", remaining);
+            break;
+        }
+        if (pvt->samples + G729_SAMPLES > BUFFER_SAMPLES) {
             ast_log(LOG_WARNING, "Out of buffer space\n");
             return -1;
         }
-        if(f->datalen - x < 8)
-            framesize = 2;  /* SID */
-        else
-            framesize = 10; /* regular 729a frame */
 #if !G72X_BCG729
         apiG729Decode(state->coder, (unsigned char *)f->FRAME_DATA + x, g729_frame_type(framesize), dst + pvt->samples);
 #elif G72X_9
-        bcg729Decoder(state->coder, (unsigned char *)f->FRAME_DATA + x, 0, 0, framesize == 2 ? 1 : 0, 0, dst + pvt->samples);
+        bcg729Decoder(state->coder, (unsigned char *)f->FRAME_DATA + x, (uint8_t)framesize, 0, framesize == 2 ? 1 : 0, 0, dst + pvt->samples);
 #endif
         pvt->samples += G729_SAMPLES;
         pvt->datalen += 2*G729_SAMPLES;
@@ -418,6 +450,16 @@ static int lintog72x_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 {
     struct g72x_coder_pvt *state = pvt->pvt;
 
+    if (f->datalen == 0 && f->samples == 0)
+        return 0;
+    if (!f->FRAME_DATA || f->datalen < 0 || f->samples < 0 || f->datalen != f->samples * 2) {
+        ast_log(LOG_WARNING, "Invalid signed linear frame (datalen=%d, samples=%d)\n", f->datalen, f->samples);
+        return -1;
+    }
+    if (pvt->samples < 0 || f->samples > BUFFER_SAMPLES - pvt->samples) {
+        ast_log(LOG_WARNING, "Out of buffer space\n");
+        return -1;
+    }
     memcpy(state->buf + pvt->samples, f->FRAME_DATA, f->datalen);
     pvt->samples += f->samples;
     return 0;
@@ -450,7 +492,11 @@ static struct ast_frame *lintog72x_frameout(struct ast_trans_pvt *pvt)
     /* We can't work on anything less than a frame in size */
     if (pvt->samples < G72X_SAMPLES)
         return NULL;
+#if G72X_ASTERISK >= 14
+    while (pvt->samples >= G72X_SAMPLES && datalen + G72X_FRAME_LEN <= pvt->t->buf_size) {
+#else
     while (pvt->samples >= G72X_SAMPLES) {
+#endif
 #if !G72X_BCG729
     #if G72X_9
         apiG729Encode(state->coder, state->buf + samples, (unsigned char *)(pvt->OUTBUF_G72X) + datalen, G729A_CODEC, &frametype);
@@ -497,8 +543,10 @@ static void g72xtolin_destroy(struct ast_trans_pvt *pvt)
     ippsFree(state->coder);
     ippsFree(state->scratch_mem);
 #else
-    closeBcg729DecoderChannel(state->coder);
+    if (state->coder)
+        closeBcg729DecoderChannel(state->coder);
 #endif
+    state->coder = NULL;
     g72x_print_debug_on_destroy();
 }
 
@@ -509,8 +557,10 @@ static void lintog72x_destroy(struct ast_trans_pvt *pvt)
     ippsFree(state->coder);
     ippsFree(state->scratch_mem);
 #else
-    closeBcg729EncoderChannel(state->coder);
+    if (state->coder)
+        closeBcg729EncoderChannel(state->coder);
 #endif
+    state->coder = NULL;
     g72x_print_debug_on_destroy();
 }
 
@@ -703,24 +753,33 @@ static int load_module(void)
 #endif
 
     res = ast_register_translator(&g72xtolin);
-    if (!res)
-        res = ast_register_translator(&lintog72x);
-    else
+    if (res)
+        return res;
+
+    res = ast_register_translator(&lintog72x);
+    if (res) {
         ast_unregister_translator(&g72xtolin);
+        return res;
+    }
 
     ast_cli_register(&cli_g72x);
 
-    return res;
+    return 0;
 }
 
 static int unload_module(void)
 {
     int res;
 
+    ast_cli_unregister(&cli_g72x);
     res = ast_unregister_translator(&lintog72x);
     res |= ast_unregister_translator(&g72xtolin);
 
-    ast_cli_unregister(&cli_g72x);
+    if (frame_sizes != NULL) {
+        void *tmp = frame_sizes;
+        frame_sizes = NULL;
+        ast_free(tmp);
+    }
 
     return res;
 }
