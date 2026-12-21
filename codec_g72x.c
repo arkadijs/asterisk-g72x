@@ -320,6 +320,7 @@ static struct ast_frame *g72xtolin_sample(void)
 }
 
 #if !G72X_BCG729
+/* Used for IPP G.729/G.723.1 PLC; Bcg729 is G.729-only and takes NULL on erasure */
 static unsigned char lost_frame[G72X_FRAME_LEN] = { 0 };
 #endif
 
@@ -376,7 +377,7 @@ static int g72xtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
         else if (remaining == 2)
             framesize = 2;  /* Annex B SID */
         else {
-            ast_debug(1, "Ignoring truncated/unsupported G.729 frame tail (%d bytes)\n", remaining);
+            ast_debug(3, "Ignoring truncated/unsupported G.729 frame tail (%d bytes)\n", remaining);
             break;
         }
         if (pvt->samples + G729_SAMPLES > BUFFER_SAMPLES) {
@@ -414,6 +415,10 @@ static int g72xtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
     int framesize;
     int x;
 
+    if (f->datalen < 0 || (f->datalen > 0 && !f->FRAME_DATA)) {
+        return -1;
+    }
+
     DEBUG_FRAME_SIZE_INC;
 
     if (f->datalen == 0) {  /* Native PLC interpolation */
@@ -431,12 +436,16 @@ static int g72xtolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 
     badframe = 0;
     for(x = 0; x < f->datalen; x += framesize) {
+        frametype = *((unsigned char *)f->FRAME_DATA + x) & (short)0x0003;
+        framesize = g723_frame_length(frametype);
+        if (f->datalen - x < framesize) {
+            ast_debug(3, "Ignoring truncated G.723.1 frame (%d bytes, need %d)\n", f->datalen - x, framesize);
+            break;
+        }
         if (pvt->samples + G723_SAMPLES > BUFFER_SAMPLES) {
             ast_log(LOG_WARNING, "Out of buffer space\n");
             return -1;
         }
-        frametype = *((unsigned char *)f->FRAME_DATA + x) & (short)0x0003;
-        framesize = g723_frame_length(frametype);
         apiG723Decode(state->coder, (void *)f->FRAME_DATA + x, badframe, dst + pvt->samples);
         pvt->samples += G723_SAMPLES;
         pvt->datalen += 2*G723_SAMPLES;
@@ -452,12 +461,16 @@ static int lintog72x_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 
     if (f->datalen == 0 && f->samples == 0)
         return 0;
-    if (!f->FRAME_DATA || f->datalen < 0 || f->samples < 0 || f->datalen != f->samples * 2) {
+    if (!f->FRAME_DATA || f->datalen < 0 || f->samples < 0) {
         ast_log(LOG_WARNING, "Invalid signed linear frame (datalen=%d, samples=%d)\n", f->datalen, f->samples);
         return -1;
     }
     if (pvt->samples < 0 || f->samples > BUFFER_SAMPLES - pvt->samples) {
         ast_log(LOG_WARNING, "Out of buffer space\n");
+        return -1;
+    }
+    if (f->datalen != f->samples * 2) {
+        ast_log(LOG_WARNING, "Invalid signed linear frame (datalen=%d, samples=%d)\n", f->datalen, f->samples);
         return -1;
     }
     memcpy(state->buf + pvt->samples, f->FRAME_DATA, f->datalen);
@@ -776,9 +789,8 @@ static int unload_module(void)
     res |= ast_unregister_translator(&g72xtolin);
 
     if (frame_sizes != NULL) {
-        void *tmp = frame_sizes;
+        ast_free(frame_sizes);
         frame_sizes = NULL;
-        ast_free(tmp);
     }
 
     return res;
